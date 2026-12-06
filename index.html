@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Near-Camera Teleprompter</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f7f7f5; --fg: #151515; --muted: #666; --card: #fff; --line: #dcdcd8; --accent: #1f5eff; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #121212; --fg: #ececec; --muted: #9a9a9a; --card: #1c1c1c; --line: #333; --accent: #6b95ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+  main { max-width: 760px; margin: 0 auto; padding: 40px 16px 64px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  textarea { width: 100%; min-height: 320px; padding: 14px 16px; font: 18px/1.55 system-ui, sans-serif; background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 10px; resize: vertical; }
+  .meta, .note { color: var(--muted); font-size: 14px; }
+  .meta { margin: 6px 0 20px; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px 28px; align-items: center; margin-bottom: 22px; }
+  .row > div { display: flex; gap: 16px; }
+  label { display: flex; gap: 8px; align-items: center; }
+  input[type=number] { width: 72px; padding: 6px 8px; font: inherit; background: var(--card); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; }
+  #open { font: 600 17px system-ui, sans-serif; padding: 12px 24px; border: 0; border-radius: 10px; background: var(--accent); color: #fff; cursor: pointer; }
+  #open:focus-visible { outline: 3px solid var(--fg); outline-offset: 2px; }
+  details { margin-top: 28px; }
+  summary { cursor: pointer; font-weight: 600; }
+  kbd { font: 13px ui-monospace, monospace; padding: 1px 6px; border: 1px solid var(--line); border-radius: 4px; background: var(--card); }
+  li { margin: 4px 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Near-Camera Teleprompter</h1>
+  <p class="sub">Read your speech while looking into the camera. Paste your script, open the prompter, and drag it right under your webcam.</p>
+
+  <textarea id="script" placeholder="Paste your speech here…" aria-label="Your script"></textarea>
+  <div class="meta" id="meta"></div>
+
+  <div class="row">
+    <div role="radiogroup" aria-label="Scrolling">
+      <label><input type="radio" name="mode" value="speed"> Auto-scroll</label>
+      <label><input type="radio" name="mode" value="voice" id="voiceRadio"> Follow my voice</label>
+    </div>
+    <label id="speedLabel">Speed <input id="speed" type="number" min="5" max="300" step="5"> px/s</label>
+    <label>Text size <input id="size" type="number" min="16" max="120" step="2"> px</label>
+  </div>
+
+  <button id="open">Open prompter</button>
+  <p class="note" id="support"></p>
+
+  <details>
+    <summary>Keys and tips</summary>
+    <ul>
+      <li><kbd>Space</kbd> play / pause (in voice mode: start / stop listening)</li>
+      <li><kbd>↑</kbd> <kbd>↓</kbd> faster / slower &nbsp; <kbd>+</kbd> <kbd>−</kbd> text size &nbsp; <kbd>R</kbd> restart</li>
+      <li><kbd>←</kbd> <kbd>→</kbd> or <kbd>Page Up</kbd> <kbd>Page Down</kbd> jump a line (presentation clickers work too)</li>
+      <li>Keys only work while the prompter window is focused. Click it once, or use the buttons that appear when you hover over it.</li>
+      <li>Read the line next to the ▶ marker. Keep it near the top so your eyes stay close to the lens.</li>
+      <li>In Zoom/Meet, share a specific window instead of your whole screen, or your audience will see the prompter.</li>
+      <li>Keep this tab open. Closing it closes the prompter.</li>
+    </ul>
+  </details>
+</main>
+
+<script src="match.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem('ncp.' + k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem('ncp.' + k, JSON.stringify(v)); } catch {} },
+};
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const settings = { mode: store.get('mode', 'speed'), speed: store.get('speed', 40), size: store.get('size', 36) };
+if (!SR) settings.mode = 'speed';
+let win = null, view, textEl;
+let words = [], scriptNorm = [];   // only words that normalize to something (skips "—" etc.)
+let cursor = 0;                    // voice mode: index of next unread word
+let pos = 0, target = 0, lastSet = 0, lastT = 0, playing = false;
+let rec = null;
+
+// ---------- editor page ----------
+$('script').value = store.get('script', '');
+$('speed').value = settings.speed;
+$('size').value = settings.size;
+document.querySelector(`input[name=mode][value=${settings.mode}]`).checked = true;
+
+function updateMeta() {
+  const n = $('script').value.split(/\s+/).filter(Boolean).length;
+  $('meta').textContent = n ? `${n} words · about ${Math.max(1, Math.round(n / 130))} min at a normal speaking pace` : '';
+}
+function updateModeUI() {
+  $('speedLabel').hidden = settings.mode === 'voice';
+  if (win) { win.document.body.classList.toggle('voice', settings.mode === 'voice'); setPlaying(false); setCursor(wordAtLine(pos)); }
+}
+updateMeta();
+updateModeUI();
+
+const notes = [];
+if (!('documentPictureInPicture' in window)) notes.push("This browser can't keep the prompter on top of other windows. Chrome or Edge works best.");
+if (!SR) { $('voiceRadio').disabled = true; notes.push('"Follow my voice" needs Chrome or Edge.'); }
+$('support').textContent = notes.join(' ');
+
+$('script').addEventListener('input', () => {
+  store.set('script', $('script').value);
+  updateMeta();
+  if (win) { renderText(); target = targetFor(cursor); }
+});
+document.querySelectorAll('input[name=mode]').forEach((r) => r.addEventListener('change', () => {
+  settings.mode = r.value; store.set('mode', r.value); updateModeUI();
+}));
+$('speed').addEventListener('change', () => changeSpeed(0, +$('speed').value));
+$('size').addEventListener('change', () => changeSize(0, +$('size').value));
+$('open').addEventListener('click', openPrompter);
+
+// ---------- prompter window ----------
+const PROMPTER_CSS = `
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #000; color: #fff; font-family: system-ui, -apple-system, sans-serif; }
+  body { --line: 22vh; }
+  #view { position: absolute; inset: 0; overflow-y: auto; scrollbar-width: none; font-size: var(--size);
+    -webkit-mask-image: linear-gradient(to bottom, rgba(0,0,0,.3) calc(var(--line) - .4em), #000 var(--line));
+            mask-image: linear-gradient(to bottom, rgba(0,0,0,.3) calc(var(--line) - .4em), #000 var(--line)); }
+  #view::-webkit-scrollbar { display: none; }
+  #text { padding: var(--line) 6% 100vh; line-height: 1.35; font-weight: 500; }
+  #text p { margin: 0; }
+  #text p:empty { height: .6em; }
+  .read { color: #6f6f6f; }
+  #mark { position: fixed; left: 1.5%; top: calc(var(--line) + var(--size) * .45); font-size: calc(var(--size) * .4); color: #6b95ff; pointer-events: none; }
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; justify-content: center;
+    padding: 8px; background: rgba(24,24,24,.9); font-size: 14px; opacity: 0; transition: opacity .2s; }
+  body:hover #bar, body.paused #bar { opacity: 1; }
+  #bar button { background: #333; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; font: inherit; cursor: pointer; min-width: 34px; }
+  #bar button:hover { background: #444; }
+  #speedval { min-width: 64px; text-align: center; color: #ccc; }
+  #status { color: #aaa; margin-left: 6px; }
+  .voice .speedctl { display: none; }
+  .speedctl { display: flex; gap: 6px; align-items: center; }
+`;
+const PROMPTER_HTML = `
+  <div id="view"><div id="text"></div></div>
+  <div id="mark">▶</div>
+  <div id="bar">
+    <button id="restart" title="Restart (R)" aria-label="Restart">⏮</button>
+    <button id="play" title="Play / pause (Space)" aria-label="Play">▶</button>
+    <span class="speedctl">
+      <button id="slower" title="Slower (↓)" aria-label="Slower">−</button>
+      <span id="speedval"></span>
+      <button id="faster" title="Faster (↑)" aria-label="Faster">+</button>
+    </span>
+    <button id="smaller" title="Smaller text (−)" aria-label="Smaller text">A−</button>
+    <button id="bigger" title="Bigger text (+)" aria-label="Bigger text">A+</button>
+    <span id="status" role="status"></span>
+  </div>
+`;
+
+
+async function openPrompter() {
+  if (win) { win.focus(); return; }
+  try {
+    if ('documentPictureInPicture' in window) {
+      win = await documentPictureInPicture.requestWindow({ width: 640, height: 260 });
+    } else {
+      win = window.open('', 'prompter', 'width=640,height=260');
+    }
+  } catch { win = null; }
+  if (!win) { alert('The prompter window was blocked. Allow pop-ups for this page and try again.'); return; }
+
+  const doc = win.document;
+  doc.title = 'Prompter';
+  doc.head.innerHTML = `<style>${PROMPTER_CSS}</style>`;
+  doc.body.innerHTML = PROMPTER_HTML;
+  view = doc.getElementById('view');
+  textEl = doc.getElementById('text');
+  doc.getElementById('restart').onclick = restart;
+  doc.getElementById('play').onclick = () => setPlaying(!playing);
+  doc.getElementById('slower').onclick = () => changeSpeed(-5);
+  doc.getElementById('faster').onclick = () => changeSpeed(5);
+  doc.getElementById('smaller').onclick = () => changeSize(-2);
+  doc.getElementById('bigger').onclick = () => changeSize(2);
+  doc.getElementById('bar').addEventListener('mousedown', (e) => e.preventDefault()); // keep focus off buttons so Space isn't double-handled
+  doc.addEventListener('keydown', onKey);
+  win.addEventListener('pagehide', onClosed);
+
+  doc.body.classList.toggle('voice', settings.mode === 'voice');
+  pos = target = lastSet = lastT = cursor = 0;
+  changeSize(0);
+  changeSpeed(0);
+  renderText();
+  setPlaying(false);
+  // Use the prompter's own animation clock: the main tab is hidden behind Zoom and would be throttled.
+  win.requestAnimationFrame(tick);
+}
+
+function onClosed() {
+  setPlaying(false);
+  win = null;
+  words = []; scriptNorm = [];
+}
+
+function renderText() {
+  const doc = win.document;
+  textEl.textContent = '';
+  words = [];
+  for (const line of $('script').value.split('\n')) {
+    const p = doc.createElement('p');
+    for (const tok of line.split(/\s+/).filter(Boolean)) {
+      const s = doc.createElement('span');
+      s.textContent = tok + ' ';
+      const norm = normalizeWord(tok);
+      if (norm) words.push({ el: s, norm });
+      p.append(s);
+    }
+    textEl.append(p);
+  }
+  if (!words.length) textEl.textContent = 'Paste your script in the main window.';
+  scriptNorm = words.map((w) => w.norm);
+  setCursor(Math.min(cursor, words.length));
+}
+
+function linePx() { return parseFloat(win.getComputedStyle(textEl).paddingTop); }
+function targetFor(i) { const w = words[Math.min(i, words.length - 1)]; return w ? w.el.offsetTop - linePx() : 0; }
+// ponytail: linear scan, fine for speeches of a few thousand words
+function wordAtLine(top) {
+  const y = top + linePx() - 2;
+  const i = words.findIndex((w) => w.el.offsetTop >= y);
+  return i === -1 ? words.length : i;
+}
+
+function setCursor(n) {
+  cursor = n;
+  const voice = settings.mode === 'voice';
+  words.forEach((w, i) => w.el.classList.toggle('read', voice && i < n));
+  if (voice) target = targetFor(n);
+}
+
+function tick(t) {
+  if (!win) return;
+  const dt = lastT ? Math.min(0.1, (t - lastT) / 1000) : 0;
+  lastT = t;
+  if (Math.abs(view.scrollTop - lastSet) > 2) { // scrolled by hand (trackpad / wheel)
+    pos = target = view.scrollTop;
+    if (settings.mode === 'voice') { setCursor(wordAtLine(pos)); target = pos; }
+  }
+  if (settings.mode === 'speed') { if (playing) pos += settings.speed * dt; }
+  else pos += (target - pos) * Math.min(1, dt * 6);
+  const max = view.scrollHeight - view.clientHeight;
+  pos = Math.max(0, Math.min(max, pos));
+  view.scrollTop = pos;
+  lastSet = view.scrollTop;
+  if (playing && settings.mode === 'speed' && pos >= max) setPlaying(false);
+  win.requestAnimationFrame(tick);
+}
+
+function setPlaying(p) {
+  playing = p;
+  if (rec) { rec.onend = null; rec.abort(); rec = null; }
+  if (!win) return;
+  const doc = win.document;
+  doc.getElementById('play').textContent = p ? '⏸' : '▶';
+  doc.getElementById('play').setAttribute('aria-label', p ? 'Pause' : 'Play');
+  doc.body.classList.toggle('paused', !p);
+  status('');
+  if (p && settings.mode === 'voice') startListening();
+}
+
+function startListening() {
+  if (!SR) { status('Voice mode needs Chrome or Edge.'); playing = false; return; }
+  rec = new SR();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = navigator.language || 'en-US';
+  rec.onresult = (e) => {
+    let text = '';
+    for (let i = Math.max(0, e.results.length - 2); i < e.results.length; i++) text += ' ' + e.results[i][0].transcript;
+    const spoken = text.split(/\s+/).map(normalizeWord).filter(Boolean).slice(-3);
+    const next = findPosition(scriptNorm, spoken, cursor);
+    if (next !== cursor) setCursor(next);
+  };
+  rec.onerror = (e) => {
+    if (e.error === 'no-speech' || e.error === 'aborted') return; // onend restarts
+    setPlaying(false);
+    status(e.error === 'not-allowed' || e.error === 'service-not-allowed'
+      ? 'Microphone blocked. Allow it in the main tab’s address bar.'
+      : 'Voice stopped (' + e.error + '). Press Space to retry.');
+  };
+  rec.onend = () => { try { rec.start(); } catch {} }; // Chrome stops after a pause in speech; keep listening
+  try { rec.start(); status('Listening…'); } catch { status('Could not start the microphone.'); }
+}
+
+function status(msg) { if (win) win.document.getElementById('status').textContent = msg; }
+
+function restart() {
+  pos = target = 0;
+  setCursor(0);
+}
+
+function jump(dir) {
+  const next = pos + dir * settings.size * 1.35;
+  if (settings.mode === 'voice') setCursor(wordAtLine(Math.max(0, next)));
+  else pos = target = next;
+}
+
+function changeSpeed(d, abs) {
+  settings.speed = Math.max(5, Math.min(300, Math.round(abs ?? settings.speed + d) || 40));
+  store.set('speed', settings.speed);
+  $('speed').value = settings.speed;
+  if (win) win.document.getElementById('speedval').textContent = settings.speed + ' px/s';
+}
+
+function changeSize(d, abs) {
+  settings.size = Math.max(16, Math.min(120, Math.round(abs ?? settings.size + d) || 36));
+  store.set('size', settings.size);
+  $('size').value = settings.size;
+  if (win) {
+    win.document.body.style.setProperty('--size', settings.size + 'px');
+    if (settings.mode === 'voice') target = targetFor(cursor);
+  }
+}
+
+function onKey(e) {
+  const k = e.key;
+  if (k === ' ') setPlaying(!playing);
+  else if (k === 'ArrowUp') changeSpeed(5);
+  else if (k === 'ArrowDown') changeSpeed(-5);
+  else if (k === '+' || k === '=') changeSize(2);
+  else if (k === '-' || k === '_') changeSize(-2);
+  else if (k === 'r' || k === 'R') restart();
+  else if (k === 'ArrowRight' || k === 'PageDown') jump(1);
+  else if (k === 'ArrowLeft' || k === 'PageUp') jump(-1);
+  else return;
+  e.preventDefault();
+}
+</script>
+</body>
+</html>
