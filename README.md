@@ -4,7 +4,7 @@ A free teleprompter that sits right under your webcam, so you can read your spee
 
 It runs in your browser. Nothing to download or install, no account, and your script never leaves your computer (except in voice mode; see below).
 
-**Use it:** https://YOUR-GITHUB-USERNAME.github.io/near-camera-teleprompter/
+**Use it:** https://sumeetpramod.github.io/CamPrompter/
 
 ## How to use it
 
